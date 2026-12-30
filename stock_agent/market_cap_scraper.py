@@ -82,9 +82,20 @@ def get_companies_from_page(page_num):
     
     print(f"Scraping page {page_num}...")
     try:
-        response = requests.get(url, headers=headers, verify=False)
-        response.raise_for_status()
-        
+        # Retry transient network failures (e.g. WinError 10054 connection reset)
+        response = None
+        for attempt in range(4):
+            try:
+                response = requests.get(url, headers=headers, verify=False, timeout=30)
+                response.raise_for_status()
+                break
+            except (requests.ConnectionError, requests.Timeout) as net_err:
+                if attempt == 3:
+                    raise
+                wait = 3 * (attempt + 1)
+                print(f"  Page {page_num}: {type(net_err).__name__}, retrying in {wait}s...", flush=True)
+                time.sleep(wait)
+
         soup = BeautifulSoup(response.text, 'html.parser')
         companies = []
         
