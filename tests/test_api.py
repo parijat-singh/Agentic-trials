@@ -22,8 +22,15 @@ def test_status_endpoint():
 
 
 def test_analyze_post():
-    response = client.post("/analyze", json={})
-    assert response.status_code in (200, 400)
+    # Don't launch a real pipeline from the test suite; release the slot we claim.
+    import api_server
+    from unittest.mock import patch
+    try:
+        with patch("api_server.threading.Thread"):
+            response = client.post("/analyze", json={})
+        assert response.status_code in (200, 400)
+    finally:
+        api_server.state.owner = None
 
 
 def test_stop_endpoint():
@@ -121,3 +128,58 @@ def test_etf_status_invalid_id():
 def test_etf_log_invalid_id():
     """GET /etf-log/{id} returns 400 for a malformed session ID."""
     assert client.get("/etf-log/nonexistent-id-99").status_code == 400
+
+
+
+def test_analyze_stops_running_pipeline_and_starts_new_one():
+    """Run Analysis takes over: anything already running is stopped first."""
+    import api_server
+    from unittest.mock import patch
+    with patch("api_server._stop_running_pipelines", return_value=["pipeline"]) as stop_mock, \
+         patch("api_server.threading.Thread"):
+        r = client.post("/analyze", json={"skip_scraper": True})
+    try:
+        assert r.status_code == 200
+        stop_mock.assert_called_once()
+        assert r.json()["stopped_previous"] == ["pipeline"]
+        assert "Stopped previous run" in r.json()["message"]
+    finally:
+        api_server.state.owner = None
+
+
+def test_smart_portfolio_start_stops_running_pipelines():
+    import api_server
+    from unittest.mock import patch
+    with patch("api_server._stop_running_pipelines", return_value=["pipeline"]) as stop_mock, \
+         patch("api_server.threading.Thread"):
+        r = client.post("/smart-portfolio", json={})
+    try:
+        assert r.status_code == 200
+        stop_mock.assert_called_once()
+        assert r.json()["stopped_previous"] == ["pipeline"]
+    finally:
+        api_server.state.owner = None
+
+
+def test_stale_run_cannot_clear_newer_runs_slot():
+    import api_server
+    old = api_server.state.begin_run("pipeline")
+    new = api_server.state.begin_run("pipeline")
+    api_server.state.end_run(old)          # old run finishing late
+    assert api_server.state.owner is not None and api_server.state.owner[1] == new
+    api_server.state.end_run(new)
+    assert api_server.state.owner is None
+
+
+def test_stop_kills_process_tree_and_marks_stopped():
+    import api_server
+    from unittest.mock import patch, MagicMock
+    fake = MagicMock()
+    api_server.state.process = fake
+    api_server.state.status = "running"
+    with patch("api_server._kill_process_tree") as kill:
+        r = client.post("/stop")
+    assert r.status_code == 200 and r.json()["status"] == "stopped"
+    kill.assert_called_once_with(fake)
+    assert api_server.state.status == "stopped" and api_server.state.process is None
+    api_server.state.status = "idle"

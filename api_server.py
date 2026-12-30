@@ -75,6 +75,9 @@ class PipelineState:
         self.status: str = "idle"  # idle, running, completed, error, stopped
         self.return_code: Optional[int] = None
         self._lock = threading.Lock()
+        self.owner: Optional[tuple] = None   # (label, token) of the active run
+        self._token_seq = 0
+        self.thread: Optional[threading.Thread] = None
 
     def append_log(self, line: str) -> None:
         with self._lock:
@@ -88,7 +91,79 @@ class PipelineState:
         with self._lock:
             return "".join(self.logs)
 
+    # ── Single-run slot ──────────────────────────────────────────────────────
+    # The stock pipeline (scrape -> rank -> optimize) writes shared files
+    # (DB, top_50_stocks.csv, optimal_portfolio.csv), so only one run may be
+    # active at a time, whether started from the Pipeline tab or Smart Portfolio.
+    # Starting a new run STOPS the old one (see _stop_running_pipelines); each run
+    # holds a unique token so a dying old run can never clear a newer run's slot.
+    def begin_run(self, label: str) -> int:
+        with self._lock:
+            self._token_seq += 1
+            self.owner = (label, self._token_seq)
+            return self._token_seq
+
+    def end_run(self, token: int) -> None:
+        with self._lock:
+            if self.owner and self.owner[1] == token:
+                self.owner = None
+
 state = PipelineState()
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Kill a subprocess AND all its children (pipeline scripts spawn their own)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           capture_output=True, timeout=15)
+        else:
+            import signal
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    finally:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def _stop_running_pipelines() -> List[str]:
+    """Stop every active stock-pipeline run: the Pipeline-tab run (killing its whole
+    process tree) and any Smart Portfolio run (kill its pipeline subprocess and flag
+    it so its later phases cancel). Returns labels of what was stopped."""
+    stopped: List[str] = []
+
+    proc = state.process
+    if proc:
+        state.append_log("\n[API] Stopping running pipeline (process tree)...\n")
+        state.status = "stopped"  # set first so the run thread doesn't overwrite it with "error"
+        try:
+            _kill_process_tree(proc)
+        except Exception as e:
+            state.append_log(f"\n[API] Error stopping process: {e}\n")
+        state.process = None
+        stopped.append("pipeline")
+
+    for sess in smart_portfolio_sessions.values():
+        if sess.get("status") == "running":
+            sess["_stopped"] = True
+            sp = sess.get("_proc")
+            if sp is not None:
+                try:
+                    _kill_process_tree(sp)
+                except Exception:
+                    pass
+            stopped.append("smart-portfolio")
+
+    # Let the old Pipeline-tab thread finish unwinding before a new run starts,
+    # otherwise it could clobber the new run's state.process / status.
+    t = state.thread
+    if t is not None and t.is_alive() and t is not threading.current_thread():
+        t.join(timeout=15)
+    return stopped
 
 
 def _cleanup_old_sessions(sessions: Dict[str, Dict], max_age_hours: int = 24) -> None:
@@ -200,7 +275,7 @@ def run_etf_pipeline_background(session_id: str, req: ETFAnalyzeRequest):
     threading.Thread(target=run).start()
 
 
-def run_pipeline_background(cmd, cwd):
+def run_pipeline_background(cmd, cwd, run_token=None):
     """
     Runs the pipeline in background, captures output, and updates state.
     """
@@ -235,7 +310,8 @@ def run_pipeline_background(cmd, cwd):
                 cwd=cwd,
                 bufsize=1,
                 env=env,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0,
+                start_new_session=(os.name != 'nt'),
             )
             state.process = p
             
@@ -251,17 +327,19 @@ def run_pipeline_background(cmd, cwd):
             state.return_code = return_code
             state.process = None
 
+            # Don't overwrite "stopped" when the user killed the run via /stop
             if return_code == 0:
-                state.status = "completed"
+                if state.status != "stopped":
+                    state.status = "completed"
                 msg = "\n[API] Pipeline finished successfully.\n"
                 state.append_log(msg)
                 log_file.write(msg)
             else:
-                if return_code == 15 or return_code == 1:  # SIGTERM or Error
+                if state.status != "stopped":
                     state.status = "error"
-                    msg = f"\n[API] Pipeline finished with exit code {return_code}.\n"
-                    state.append_log(msg)
-                    log_file.write(msg)
+                msg = f"\n[API] Pipeline finished with exit code {return_code}.\n"
+                state.append_log(msg)
+                log_file.write(msg)
 
     except Exception as e:
         state.status = "error"
@@ -272,6 +350,9 @@ def run_pipeline_background(cmd, cwd):
                 lf.write(msg)
         except: pass
         state.process = None
+    finally:
+        if run_token is not None:
+            state.end_run(run_token)
 
 @app.post("/analyze")
 async def run_analysis(req: AnalyzeRequest, _: None = Depends(_require_api_key)):
@@ -281,12 +362,14 @@ async def run_analysis(req: AnalyzeRequest, _: None = Depends(_require_api_key))
     """
     global state
 
-    if state.status == "running":
-        raise HTTPException(status_code=400, detail="Pipeline is already running.")
+    # Starting a new run takes over: stop anything already running first
+    # (Pipeline tab or Smart Portfolio), then start fresh.
+    stopped = _stop_running_pipelines()
+    run_token = state.begin_run("pipeline")
 
     # Construct command
     cmd = [sys.executable, "-u", "run_pipeline.py"]
-    
+
     cmd.append(f"--min-history={req.min_history}")
     cmd.append(f"--min-ipo={req.min_history}")
     cmd.append(f"--max-ipo={req.max_ipo}")
@@ -319,10 +402,14 @@ async def run_analysis(req: AnalyzeRequest, _: None = Depends(_require_api_key))
     cwd = os.path.dirname(os.path.abspath(__file__))
     
     # Start Thread
-    t = threading.Thread(target=run_pipeline_background, args=(cmd, cwd))
+    t = threading.Thread(target=run_pipeline_background, args=(cmd, cwd, run_token))
+    state.thread = t
     t.start()
     
-    return {"status": "started", "message": "Pipeline started in background."}
+    msg = "Pipeline started in background."
+    if stopped:
+        msg = f"Stopped previous run ({', '.join(stopped)}). " + msg
+    return {"status": "started", "message": msg, "stopped_previous": stopped}
 
 @app.post("/portfolio-compare")
 async def portfolio_compare(req: PortfolioCompareRequest, _: None = Depends(_require_api_key)):
@@ -728,7 +815,7 @@ class SmartPortfolioRequest(BaseModel):
 smart_portfolio_sessions: Dict[str, Dict] = {}
 
 
-def _run_smart_portfolio_background(session_id: str, req: SmartPortfolioRequest) -> None:
+def _run_smart_portfolio_background(session_id: str, req: SmartPortfolioRequest, run_token: Optional[int] = None) -> None:
     """Construct the pipeline command and hand off to the runner."""
     import json as _json
     from smart_portfolio.runner import run_smart_portfolio
@@ -769,26 +856,32 @@ def _run_smart_portfolio_background(session_id: str, req: SmartPortfolioRequest)
     if req.skip_scraper:
         cmd.append("--skip-scraper")
 
-    run_smart_portfolio(
-        session_id=session_id,
-        pipeline_cmd=cmd,
-        target_size=req.target_portfolio_size,
-        sessions=smart_portfolio_sessions,
-        root_dir=root_dir,
-    )
+    try:
+        run_smart_portfolio(
+            session_id=session_id,
+            pipeline_cmd=cmd,
+            target_size=req.target_portfolio_size,
+            sessions=smart_portfolio_sessions,
+            root_dir=root_dir,
+        )
+    finally:
+        if run_token is not None:
+            state.end_run(run_token)
 
 
 @app.post("/smart-portfolio")
 async def start_smart_portfolio(req: SmartPortfolioRequest, _: None = Depends(_require_api_key)):
     """Start a Smart Portfolio job: pipeline → deep analysis → filter → optimise."""
     import uuid
+    stopped = _stop_running_pipelines()
+    run_token = state.begin_run("smart-portfolio")
     session_id = str(uuid.uuid4())[:8]
     threading.Thread(
         target=_run_smart_portfolio_background,
-        args=(session_id, req),
+        args=(session_id, req, run_token),
         daemon=True,
     ).start()
-    return {"status": "started", "session_id": session_id}
+    return {"status": "started", "session_id": session_id, "stopped_previous": stopped}
 
 
 @app.get("/smart-portfolio-status/{session_id}")
@@ -810,26 +903,10 @@ def get_smart_portfolio_status(session_id: str, _: None = Depends(_require_api_k
 @app.post("/stop")
 def stop_process(_: None = Depends(_require_api_key)):
     """Terminate the running stock pipeline process."""
-    global state
-    proc = state.process
-    if proc:
-        state.append_log("\n[API] User requested STOP. Terminating process...\n")
-        try:
-            proc.terminate()
-            # Wait up to 5 s for a clean exit; escalate to SIGKILL if needed
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=2)
-        except Exception as e:
-            state.append_log(f"\n[API] Error stopping process: {e}\n")
-        # Set status only after the process has actually exited
-        state.status = "stopped"
-        state.process = None
-        return {"status": "stopped", "message": "Process terminated."}
-    else:
-        return {"status": "idle", "message": "No process running."}
+    stopped = _stop_running_pipelines()
+    if stopped:
+        return {"status": "stopped", "message": "Process terminated.", "stopped": stopped}
+    return {"status": "idle", "message": "No process running."}
 
 if __name__ == "__main__":
     import uvicorn

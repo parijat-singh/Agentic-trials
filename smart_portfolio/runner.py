@@ -61,15 +61,23 @@ def run_smart_portfolio(
             bufsize=1,
             env=env,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+            start_new_session=(os.name != "nt"),
         )
+        sess["_proc"] = p  # lets /stop kill the pipeline's whole process tree
         for line in iter(p.stdout.readline, ""):
             if line:
                 _log(line)
         p.stdout.close()
         rc = p.wait()
+        sess["_proc"] = None
     except Exception as exc:
         sess["status"] = "error"
         _log(f"\n[Smart Portfolio] Pipeline launch error: {exc}\n")
+        return
+
+    if sess.get("_stopped"):
+        sess["status"] = "error"
+        _log("\n[Smart Portfolio] Stopped by user.\n")
         return
 
     if rc != 0:
@@ -125,6 +133,10 @@ def run_smart_portfolio(
         _log(f"\n[Smart Portfolio] SEC bulk download warning: {exc} — continuing.\n")
 
     for symbol in candidates_raw:
+        if sess.get("_stopped"):
+            sess["status"] = "error"
+            _log("\n[Smart Portfolio] Cancelled (a newer run was started or Stop was pressed).\n")
+            return
         _log(f"\n[Smart Portfolio] ── Analyzing {symbol} ──\n")
         try:
             results = run_deep_analysis(
@@ -154,6 +166,11 @@ def run_smart_portfolio(
         })
         status_label = "✓ APPROVED" if approved else "✗ REJECTED"
         _log(f"[Smart Portfolio] {symbol}: '{verdict}' → {status_label}\n")
+
+    if sess.get("_stopped"):
+        sess["status"] = "error"
+        _log("\n[Smart Portfolio] Cancelled (a newer run was started or Stop was pressed).\n")
+        return
 
     # ── Phase 3: Filter to buy signals ───────────────────────────────────────
     sess["phase"] = "optimizing"
