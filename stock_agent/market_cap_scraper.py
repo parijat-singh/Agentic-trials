@@ -1,4 +1,5 @@
 import requests
+from requests.exceptions import ConnectionError as _ReqConnError, Timeout as _ReqTimeout
 import urllib3
 # companiesmarketcap.com uses a certificate chain that Python cannot verify on
 # Windows even with certifi (intermediate CA cross-signing issue).  verify=False
@@ -89,7 +90,7 @@ def get_companies_from_page(page_num):
                 response = requests.get(url, headers=headers, verify=False, timeout=30)
                 response.raise_for_status()
                 break
-            except (requests.ConnectionError, requests.Timeout) as net_err:
+            except (_ReqConnError, _ReqTimeout) as net_err:
                 if attempt == 3:
                     raise
                 wait = 3 * (attempt + 1)
@@ -109,6 +110,10 @@ def get_companies_from_page(page_num):
                 code_div = row.find('div', class_='company-code')
                 if not code_div:
                     continue
+                # The site nests the rank in a <span class="rank"> inside company-code;
+                # drop it so "1" + "AAPL" doesn't become the bogus ticker "1AAPL".
+                for rank_el in code_div.find_all('span', class_='rank'):
+                    rank_el.decompose()
                 symbol = code_div.text.strip()
                 
                 name_div = row.find('div', class_='company-name')

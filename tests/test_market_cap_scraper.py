@@ -289,3 +289,36 @@ def test_process_batch_fresh_download_mocked(mock_config):
                                 max_pe_by_sector={"Technology": 30}, min_market_cap=None, nyse_nasdaq_only=True
                             )
     assert "Scanned" in stats
+
+
+def test_get_companies_from_page_strips_rank_span():
+    """companiesmarketcap nests the rank in <span class="rank"> inside company-code."""
+    mock_html = """
+    <html><body><table>
+    <tr>
+        <td class="name-td">
+            <div class="company-name">Apple</div>
+            <div class="company-code"><span class="rank">1</span>AAPL</div>
+        </td>
+        <td>$3T</td>
+    </tr>
+    </table></body></html>
+    """
+    with patch("stock_agent.market_cap_scraper.requests") as mock_req:
+        mock_resp = MagicMock()
+        mock_resp.text = mock_html
+        mock_req.get.return_value = mock_resp
+        companies = get_companies_from_page(1)
+        assert companies[0]["symbol"] == "AAPL"
+
+
+def test_get_companies_from_page_retries_connection_reset():
+    import requests as real_requests
+    ok = MagicMock()
+    ok.text = '<html><body><table><tr><td class="name-td"><div class="company-code">MSFT</div></td><td>$3T</td></tr></table></body></html>'
+    with patch("stock_agent.market_cap_scraper.requests") as mock_req, \
+         patch("stock_agent.market_cap_scraper.time.sleep"):
+        mock_req.get.side_effect = [real_requests.ConnectionError("reset"), ok]
+        companies = get_companies_from_page(1)
+        assert companies[0]["symbol"] == "MSFT"
+        assert mock_req.get.call_count == 2
