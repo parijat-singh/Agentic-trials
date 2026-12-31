@@ -1,6 +1,6 @@
 # Local Development Setup
 
-Run and test the Stock Analysis Pipeline on your machine before pushing to GitHub.
+Run the application on this laptop only. No Google Cloud account or Docker setup is required. Market data and SEC downloads need internet access. AI analysis may incur provider charges.
 
 ---
 
@@ -42,7 +42,7 @@ pip install -r requirements.txt
 python api_server.py
 ```
 
-App URL: **http://localhost:8081**
+App URL: **http://127.0.0.1:8081**
 
 ---
 
@@ -77,6 +77,6 @@ python run_pipeline.py --skip-scraper
 
 1. `pytest tests/ -v`
 2. `pip-audit`
-3. Commit and push
+3. Review changes locally. No push is needed to run the application.
 
-CI will run tests, vuln scan, and deploy to Cloud Run on push to main.
+The local workflow skips cloud deployment. Older workflow revisions on GitHub may still attempt deployment.

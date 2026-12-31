@@ -1,7 +1,7 @@
-# CI/CD: Test, Vulnerability Check, Deploy to Cloud Run
-# Runs on push to main. Deploys only if tests and vuln check pass.
+# Local-only application. Keep CI checks active.
+# Cloud deployment is disabled.
 
-name: Test, Security Scan & Deploy
+name: Test and Security Scan
 
 on:
   push:
@@ -42,7 +42,7 @@ jobs:
     name: Deploy to Cloud Run
     needs: test-and-scan
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    if: false  # Laptop-only operation
     permissions:
       contents: read
       id-token: write
